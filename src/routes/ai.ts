@@ -289,6 +289,11 @@ router.post(
         if (error.retryable) {
           responseBody.retryable = true;
         }
+        // Additive, machine-readable failure class (e.g. AI_MODEL_UNAVAILABLE).
+        // Older app builds ignore it and keep using message/retryable.
+        if (error.code) {
+          responseBody.code = error.code;
+        }
         res.status(error.statusCode).json(responseBody);
         return;
       }

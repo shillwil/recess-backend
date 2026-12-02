@@ -258,7 +258,18 @@ describe('generateProgram — Gemini call path', () => {
     expect(loggedErrorMessage()).toContain('[AI_NOT_CONFIGURED]');
   });
 
-  it('backs off and retries the same model on 429, then succeeds', async () => {
+  it('backs off and retries the same model once on 429, then succeeds', async () => {
+    mockGenerateContent
+      .mockRejectedValueOnce(new GoogleGenerativeAIFetchError(429, 'Too Many Requests', 'Resource has been exhausted'))
+      .mockResolvedValueOnce(okResponse(validProgram));
+
+    const result = await generateProgram('user-1', input, 'req_test_123');
+
+    expect(modelsCalled()).toEqual(['gemini-primary', 'gemini-primary']);
+    expect(result.generation.model).toBe('gemini-primary');
+  });
+
+  it('falls back to the next model after two transient failures (429 / 503) on one model', async () => {
     mockGenerateContent
       .mockRejectedValueOnce(new GoogleGenerativeAIFetchError(429, 'Too Many Requests', 'Resource has been exhausted'))
       .mockRejectedValueOnce(new GoogleGenerativeAIFetchError(503, 'Service Unavailable', 'The model is overloaded'))
@@ -266,16 +277,34 @@ describe('generateProgram — Gemini call path', () => {
 
     const result = await generateProgram('user-1', input, 'req_test_123');
 
-    expect(modelsCalled()).toEqual(['gemini-primary', 'gemini-primary', 'gemini-primary']);
-    expect(result.generation.model).toBe('gemini-primary');
+    expect(modelsCalled()).toEqual(['gemini-primary', 'gemini-primary', 'gemini-fallback-1']);
+    expect(result.generation.model).toBe('gemini-fallback-1');
   });
 
-  it('returns AI_UPSTREAM_RATE_LIMITED (retryable) after exhausting retries on 429', async () => {
+  it('skips straight to the next model when a 429 asks for a longer wait than the backoff cap', async () => {
+    mockGenerateContent
+      .mockRejectedValueOnce(new GoogleGenerativeAIFetchError(429, 'Too Many', 'x', [
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '3600s' },
+      ]))
+      .mockResolvedValueOnce(okResponse(validProgram));
+
+    const result = await generateProgram('user-1', input, 'req_test_123');
+
+    expect(modelsCalled()).toEqual(['gemini-primary', 'gemini-fallback-1']);
+    expect(result.generation.model).toBe('gemini-fallback-1');
+  });
+
+  it('returns AI_UPSTREAM_RATE_LIMITED (retryable) after every model keeps returning 429', async () => {
     mockGenerateContent.mockRejectedValue(new GoogleGenerativeAIFetchError(429, 'Too Many Requests', 'Resource has been exhausted'));
 
     const err = await expectFailure();
 
-    expect(mockGenerateContent).toHaveBeenCalledTimes(3);
+    // Two tries on each model that has a fallback behind it, then the last attempt on the final model.
+    expect(modelsCalled()).toEqual([
+      'gemini-primary', 'gemini-primary',
+      'gemini-fallback-1', 'gemini-fallback-1',
+      'gemini-fallback-2',
+    ]);
     expect(err.code).toBe('AI_UPSTREAM_RATE_LIMITED');
     expect(err.retryable).toBe(true);
     expect(loggedErrorMessage()).toContain('status=429');

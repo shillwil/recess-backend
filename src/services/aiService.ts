@@ -424,25 +424,31 @@ export async function callGemini(
   }
 
   const genAI = new GoogleGenerativeAI(aiConfig.gemini.apiKey);
-  const model = genAI.getGenerativeModel(
-    {
-      model: modelId,
-      generationConfig: {
-        // JSON mode: the model must return a bare JSON document.
-        responseMimeType: 'application/json',
-      },
+  const model = genAI.getGenerativeModel({
+    model: modelId,
+    generationConfig: {
+      // JSON mode: the model must return a bare JSON document.
+      responseMimeType: 'application/json',
     },
-    // SDK-level timeout aborts the underlying fetch (no dangling request).
-    { timeout: timeoutMs }
-  );
+  });
 
+  // One timer, owned here and cleared in `finally`: on timeout it rejects the race and
+  // aborts the underlying fetch. (The SDK's own `timeout` option starts a timer it never
+  // clears, so every call would leave one pending for the full timeout.)
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), timeoutMs);
+    timer = setTimeout(() => {
+      reject(new Error('GEMINI_TIMEOUT'));
+      controller.abort();
+    }, timeoutMs);
   });
 
   try {
-    const result = await Promise.race([model.generateContent(prompt), timeoutPromise]);
+    const result = await Promise.race([
+      model.generateContent(prompt, { signal: controller.signal }),
+      timeoutPromise,
+    ]);
     const response = result.response;
     const usage = response.usageMetadata;
     const finishReason = response.candidates?.[0]?.finishReason;
@@ -473,10 +479,13 @@ export async function callGemini(
   }
 }
 
+/** Longest we wait between attempts, whatever the server suggests. */
+const MAX_BACKOFF_MS = 10_000;
+
 /** Exponential backoff, honouring a server-provided retry delay, capped. */
 export function computeBackoffMs(retryNumber: number, baseMs: number, retryAfterMs?: number): number {
   const exp = baseMs * Math.pow(2, Math.max(0, retryNumber - 1));
-  return Math.min(retryAfterMs ?? exp, 10_000);
+  return Math.min(retryAfterMs ?? exp, MAX_BACKOFF_MS);
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -608,7 +617,7 @@ export async function generateProgram(
   //
   // - 404 / 400 on a model  -> move to the next model in the chain (does not use up an attempt)
   // - 401 / 403 / no key    -> fail immediately (retrying cannot help)
-  // - 429 / 5xx / network   -> back off and retry the same model
+  // - 429 / 5xx / network   -> back off and retry the same model once, then move to the next model
   // - bad JSON / truncated / blocked / failed validation -> retry with a corrective prompt
   // - our timeout           -> fail immediately (the client is close to its own timeout)
   const models = buildModelChain(aiConfig.gemini.model, aiConfig.gemini.fallbackModels);
@@ -620,6 +629,8 @@ export async function generateProgram(
   let completionTokens: number | undefined;
   let modelIndex = 0;
   let attempt = 0;
+  // Consecutive 429 / 5xx / network failures on the current model.
+  let transientFailuresOnModel = 0;
   let usedModel = models[0];
   let lastFailure: { classified: ClassifiedAiError; model: string } | null = null;
   const modelsTried: string[] = [];
@@ -710,6 +721,7 @@ export async function generateProgram(
       // Model-level problem (retired id, unsupported option): try the next model.
       if (!classified.retrySameModel && classified.tryNextModel) {
         modelIndex++;
+        transientFailuresOnModel = 0;
         continue;
       }
 
@@ -718,20 +730,39 @@ export async function generateProgram(
         return fail(classified, model);
       }
 
-      attempt++;
-
       if (
         classified.code === 'AI_RESPONSE_INVALID'
         || classified.code === 'AI_RESPONSE_TRUNCATED'
         || classified.code === 'AI_RESPONSE_BLOCKED'
       ) {
+        attempt++;
         lastErrors = [
           `Your previous response could not be used (${classified.code}). Return ONLY one complete, valid JSON object matching the required schema, with no markdown and no commentary.`,
         ];
         continue;
       }
 
-      // Transient upstream failure: back off before retrying the same model.
+      // Transient upstream failure (429 / 5xx / network). Quota and capacity are per
+      // model, so after one retry on this model, or when the server asks for a longer
+      // wait than we will back off for, move down the chain instead of spending every
+      // attempt here. Switching does not use up an attempt: it is bounded by the chain
+      // length (two tries per model) and by the total deadline.
+      transientFailuresOnModel++;
+      const hasNextModel = modelIndex < models.length - 1;
+      const waitExceedsBackoffCap = (classified.retryAfterMs ?? 0) > MAX_BACKOFF_MS;
+      if (
+        classified.tryNextModel
+        && hasNextModel
+        && (transientFailuresOnModel >= 2 || waitExceedsBackoffCap)
+      ) {
+        modelIndex++;
+        transientFailuresOnModel = 0;
+        continue;
+      }
+
+      attempt++;
+
+      // Back off before retrying the same model.
       if (attempt < maxAttempts) {
         const delay = Math.min(
           computeBackoffMs(attempt, aiConfig.gemini.retryBaseDelayMs, classified.retryAfterMs),

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { AuthenticatedRequest, firebaseAuthMiddleware } from '../middleware/auth';
+import { userLimiter } from '../middleware/userLimiter';
 import { optionalAuthMiddleware } from '../middleware/optionalAuth';
 import { getOrCreateUser } from '../services/userService';
 import {
@@ -34,7 +35,7 @@ function isValidUuid(id: string): boolean {
  * List exercises with pagination, filtering, and search
  * Public endpoint with optional auth for personalization
  */
-router.get('/', optionalAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+router.get('/', optionalAuthMiddleware, userLimiter, async (req: AuthenticatedRequest, res: Response) => {
   const correlationId = (req as AuthenticatedRequest & { correlationId: string }).correlationId || generateCorrelationId();
   try {
     // Validate and sanitize query parameters

@@ -1,5 +1,6 @@
 import { Router, Response, Request } from 'express';
 import rateLimit from 'express-rate-limit';
+import { userOrIpKey } from '../middleware/rateLimitKeys';
 import { AuthenticatedRequest, firebaseAuthMiddleware } from '../middleware/auth';
 import { getOrCreateUser } from '../services/userService';
 import { createShare, getShareByToken, ShareNotFoundError } from '../services/shareService';
@@ -27,6 +28,7 @@ function getCorrelationId(req: Request): string {
 const shareCreateLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: isDevelopment ? 200 : 30, // 30 share creations per hour in production
+  keyGenerator: userOrIpKey, // per user (mounted after auth)
   message: {
     success: false,
     message: 'Too many share requests, please try again later',
@@ -46,7 +48,7 @@ const shareCreateLimiter = rateLimit({
  * Create a share link for a program or template.
  * Requires authentication (must own the item being shared).
  */
-router.post('/', shareCreateLimiter, firebaseAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+router.post('/', firebaseAuthMiddleware, shareCreateLimiter, async (req: AuthenticatedRequest, res: Response) => {
   const correlationId = getCorrelationId(req);
   try {
     // Validate request body

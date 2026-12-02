@@ -1,5 +1,7 @@
 import { Router, Response, Request } from 'express';
+import { userLimiter } from '../middleware/userLimiter';
 import rateLimit from 'express-rate-limit';
+import { userOrIpKey } from '../middleware/rateLimitKeys';
 import { AuthenticatedRequest, firebaseAuthMiddleware } from '../middleware/auth';
 import { getOrCreateUser } from '../services/userService';
 import {
@@ -50,6 +52,7 @@ function getCorrelationId(req: Request): string {
 const programWriteLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: isDevelopment ? 200 : 50, // 50 program write operations per hour
+  keyGenerator: userOrIpKey, // per user (mounted after auth)
   message: {
     success: false,
     message: 'Too many program operations, please try again later',
@@ -63,6 +66,7 @@ const programWriteLimiter = rateLimit({
 
 // All routes require authentication
 router.use(firebaseAuthMiddleware);
+router.use(userLimiter);
 
 // ============ Read Routes (no rate limiting) ============
 

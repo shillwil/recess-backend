@@ -2,6 +2,8 @@ import './services/firebase'; // Initializes Firebase Admin SDK
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
+import { getTrustProxyHops, ipKey, userOrIpKey } from './middleware/rateLimitKeys';
+import { userLimiter } from './middleware/userLimiter';
 import { config } from './config';
 import { AuthenticatedRequest, firebaseAuthMiddleware } from './middleware/auth';
 import { getOrCreateUser, updateUserProfile } from './services/userService';
@@ -21,6 +23,10 @@ import {
 } from './utils/errorResponse';
 
 const app = express();
+
+// The app runs behind Railway's proxy (one hop). Without this, req.ip is the proxy's
+// address and every client shares a single rate-limit bucket.
+app.set('trust proxy', getTrustProxyHops());
 const PORT = process.env.PORT || 3000;
 const isDevelopment = config.env === 'development';
 
@@ -56,9 +62,16 @@ const corsOptions: cors.CorsOptions = {
 };
 
 // Rate limiting configuration
+//
+// Two layers on authenticated traffic:
+//  1. generalLimiter: per client IP, applied to everything before auth. A coarse abuse
+//     ceiling sized for several users behind one NAT (office / campus wifi).
+//  2. userLimiter (middleware/userLimiter.ts): per Firebase uid, applied after auth.
+//     This is the budget a single account actually lives under.
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: isDevelopment ? 1000 : 100, // 100 requests per 15 minutes in production
+  max: isDevelopment ? 5000 : 1000, // ~1.1 req/s sustained per IP
+  keyGenerator: ipKey,
   message: {
     success: false,
     message: 'Too many requests, please try again later',
@@ -71,6 +84,7 @@ const generalLimiter = rateLimit({
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: isDevelopment ? 100 : 10, // 10 auth attempts per 15 minutes
+  keyGenerator: ipKey, // pre-auth by nature
   message: {
     success: false,
     message: 'Too many authentication attempts, please try again later',
@@ -83,6 +97,7 @@ const authLimiter = rateLimit({
 const syncLimiter = rateLimit({
   windowMs: 1 * 60 * 1000, // 1 minute
   max: isDevelopment ? 100 : 10, // 10 syncs per minute
+  keyGenerator: userOrIpKey, // runs after firebaseAuthMiddleware
   message: {
     success: false,
     message: 'Too many sync requests, please try again later',
@@ -96,6 +111,7 @@ const syncLimiter = rateLimit({
 const profileLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: isDevelopment ? 100 : 10, // 10 profile updates per hour
+  keyGenerator: userOrIpKey, // runs after firebaseAuthMiddleware
   message: {
     success: false,
     message: 'Too many profile updates, please try again later',
@@ -156,7 +172,7 @@ app.post('/api/auth/login', authLimiter, firebaseAuthMiddleware, async (req: Aut
 });
 
 // Get current user profile
-app.get('/api/me', firebaseAuthMiddleware, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+app.get('/api/me', firebaseAuthMiddleware, userLimiter, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const correlationId = (req as AuthenticatedRequest & { correlationId: string }).correlationId;
   try {
     const userRecord = await getOrCreateUser(req.user!);
@@ -172,7 +188,7 @@ app.get('/api/me', firebaseAuthMiddleware, async (req: AuthenticatedRequest, res
 });
 
 // Update user profile
-app.put('/api/me', profileLimiter, firebaseAuthMiddleware, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+app.put('/api/me', firebaseAuthMiddleware, profileLimiter, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const correlationId = (req as AuthenticatedRequest & { correlationId: string }).correlationId;
   try {
     // Validate and sanitize input
@@ -220,7 +236,7 @@ app.use('/api/ai', aiRoutes);
 app.use('/api/shares', shareRoutes);
 
 // Sync endpoint - sync user's workout data
-app.post('/api/sync', syncLimiter, firebaseAuthMiddleware, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+app.post('/api/sync', firebaseAuthMiddleware, syncLimiter, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const correlationId = (req as AuthenticatedRequest & { correlationId: string }).correlationId;
   try {
     // Validate payload structure and size limits (DoS prevention)

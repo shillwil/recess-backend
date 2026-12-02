@@ -591,6 +591,16 @@ export const exerciseSeedData: ExerciseSeedData[] = [
     exerciseType: 'compound',
   },
   {
+    name: 'Leg Extension',
+    videoFilename: 'Leg Extension.mp4',
+    primaryMuscles: ['quads'],
+    secondaryMuscles: [],
+    equipment: 'machine',
+    difficulty: 'beginner',
+    movementPattern: 'push',
+    exerciseType: 'isolation',
+  },
+  {
     name: 'Lying Leg Curl',
     videoFilename: 'Lying Leg Curl_1080p.mp4',
     primaryMuscles: ['hamstrings'],

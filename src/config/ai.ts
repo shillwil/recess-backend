@@ -1,15 +1,17 @@
 // AI Configuration — Gemini API settings and rate limits
 
-// Primary model. `gemini-3.1-flash-lite` is the stable GA replacement Google lists
-// for `gemini-3.1-flash-lite-preview`, which was shut down on 2026-05-25
-// (https://ai.google.dev/gemini-api/docs/deprecations). Never default to a
-// `-preview` id: preview ids are retired on short notice.
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+// Primary model. `gemini-4-hydrogen` is the fast, lower-cost tier of the Gemini 4 family
+// ($1.50 / $7.50 per 1M input / output tokens as of 2026-12): enough capability for
+// structured plan generation without paying for the Neon / Carbon reasoning tiers.
+// Never default to a `-preview` id: preview ids are retired on short notice
+// (https://ai.google.dev/gemini-api/docs/deprecations).
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 // Tried in order when the primary model is not served (404), rejects the
 // request (400), or is overloaded/rate limited after retries. A single retired
 // id can therefore no longer take the whole feature down.
-export const DEFAULT_GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
+// `gemini-3.1-flash-lite` shuts down on 2027-05-07; it is last so it is simply skipped then.
+export const DEFAULT_GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
 function parseModelList(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;

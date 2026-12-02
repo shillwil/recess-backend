@@ -8,7 +8,14 @@ import {
   userStrengthProfiles,
 } from '../db/schema';
 import { eq, sql } from 'drizzle-orm';
-import { aiConfig, equipmentArrayToDb, equipmentFromDb } from '../config/ai';
+import { aiConfig, buildModelChain, equipmentArrayToDb, equipmentFromDb } from '../config/ai';
+import {
+  ClassifiedAiError,
+  GeminiResponseError,
+  classifyGeminiError,
+  clientErrorFor,
+  formatErrorForLog,
+} from './aiErrors';
 import { buildProgramGenerationPrompt, buildRetryPrompt } from '../prompts/programGeneration';
 import { createTemplate, getTemplatesByIds, updateTemplateExercises } from './templateService';
 import { createProgram, isTemplateUsedInActivePrograms } from './programService';
@@ -370,7 +377,7 @@ function validateGeneratedProgram(
 
 // ============ Gemini API ============
 
-function parseGeminiResponse(text: string): GeminiProgramResponse {
+export function parseGeminiResponse(text: string): GeminiProgramResponse {
   // Strip markdown code fences if present
   let cleaned = text.trim();
   if (cleaned.startsWith('```json')) {
@@ -383,45 +390,96 @@ function parseGeminiResponse(text: string): GeminiProgramResponse {
   }
   cleaned = cleaned.trim();
 
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch (error) {
+    // Tolerate stray prose around the object (seen with some models even in JSON mode).
+    const first = cleaned.indexOf('{');
+    const last = cleaned.lastIndexOf('}');
+    if (first > 0 || (first === 0 && last !== -1 && last < cleaned.length - 1)) {
+      return JSON.parse(cleaned.slice(first, last + 1));
+    }
+    throw error;
+  }
 }
 
-async function callGemini(
+export interface GeminiCallResult {
+  text: string;
+  promptTokens?: number;
+  completionTokens?: number;
+}
+
+/**
+ * One Gemini request against a specific model. Throws the SDK's error
+ * unchanged on HTTP failures (so classifyGeminiError can read `status`), and a
+ * GeminiResponseError when the call succeeded but produced unusable output.
+ */
+export async function callGemini(
   prompt: string,
-  correlationId: string
-): Promise<{ text: string; promptTokens?: number; completionTokens?: number }> {
+  modelId: string,
+  timeoutMs: number
+): Promise<GeminiCallResult> {
   if (!aiConfig.gemini.apiKey) {
     throw new Error('GEMINI_API_KEY is not configured');
   }
 
   const genAI = new GoogleGenerativeAI(aiConfig.gemini.apiKey);
-  const model = genAI.getGenerativeModel({
-    model: aiConfig.gemini.model,
-    generationConfig: {
-      responseMimeType: 'application/json',
+  const model = genAI.getGenerativeModel(
+    {
+      model: modelId,
+      generationConfig: {
+        // JSON mode: the model must return a bare JSON document.
+        responseMimeType: 'application/json',
+      },
     },
-  });
+    // SDK-level timeout aborts the underlying fetch (no dangling request).
+    { timeout: timeoutMs }
+  );
 
+  let timer: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error('GEMINI_TIMEOUT')),
-      aiConfig.gemini.requestTimeoutMs
-    );
+    timer = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), timeoutMs);
   });
 
-  const generatePromise = model.generateContent(prompt);
+  try {
+    const result = await Promise.race([model.generateContent(prompt), timeoutPromise]);
+    const response = result.response;
+    const usage = response.usageMetadata;
+    const finishReason = response.candidates?.[0]?.finishReason;
 
-  const result = await Promise.race([generatePromise, timeoutPromise]);
-  const response = result.response;
-  const text = response.text();
-  const usage = response.usageMetadata;
+    // text() throws GoogleGenerativeAIResponseError for SAFETY/RECITATION blocks.
+    const text = response.text();
 
-  return {
-    text,
-    promptTokens: usage?.promptTokenCount,
-    completionTokens: usage?.candidatesTokenCount,
-  };
+    if (finishReason === 'MAX_TOKENS') {
+      throw new GeminiResponseError(
+        'AI_RESPONSE_TRUNCATED',
+        `Response truncated (finishReason=MAX_TOKENS, completionTokens=${usage?.candidatesTokenCount ?? 'n/a'})`
+      );
+    }
+    if (!text || !text.trim()) {
+      throw new GeminiResponseError(
+        'AI_RESPONSE_INVALID',
+        `Empty response text (finishReason=${finishReason ?? 'none'})`
+      );
+    }
+
+    return {
+      text,
+      promptTokens: usage?.promptTokenCount,
+      completionTokens: usage?.candidatesTokenCount,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
+
+/** Exponential backoff, honouring a server-provided retry delay, capped. */
+export function computeBackoffMs(retryNumber: number, baseMs: number, retryAfterMs?: number): number {
+  const exp = baseMs * Math.pow(2, Math.max(0, retryNumber - 1));
+  return Math.min(retryAfterMs ?? exp, 10_000);
+}
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 // ============ Main Generation Flow ============
 
@@ -441,7 +499,9 @@ export async function generateProgram(
   if (catalog.length === 0) {
     throw new AiGenerationError(
       'No exercises found matching your available equipment. Please select different equipment.',
-      400
+      400,
+      false,
+      'AI_NO_EXERCISES'
     );
   }
 
@@ -544,18 +604,75 @@ export async function generateProgram(
     exerciseCatalog: catalog,
   });
 
-  // 5. Call Gemini with retry logic
+  // 5. Call Gemini with retry + model fallback.
+  //
+  // - 404 / 400 on a model  -> move to the next model in the chain (does not use up an attempt)
+  // - 401 / 403 / no key    -> fail immediately (retrying cannot help)
+  // - 429 / 5xx / network   -> back off and retry the same model
+  // - bad JSON / truncated / blocked / failed validation -> retry with a corrective prompt
+  // - our timeout           -> fail immediately (the client is close to its own timeout)
+  const models = buildModelChain(aiConfig.gemini.model, aiConfig.gemini.fallbackModels);
+  const maxAttempts = aiConfig.gemini.maxRetries + 1;
+  const deadline = startTime + aiConfig.gemini.totalDeadlineMs;
+
   let parsedResponse: GeminiProgramResponse | null = null;
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
+  let modelIndex = 0;
+  let attempt = 0;
+  let usedModel = models[0];
+  let lastFailure: { classified: ClassifiedAiError; model: string } | null = null;
+  const modelsTried: string[] = [];
 
-  for (let attempt = 0; attempt <= aiConfig.gemini.maxRetries; attempt++) {
+  const fail = async (classified: ClassifiedAiError, model: string): Promise<never> => {
+    const summary = formatErrorForLog(classified, model);
+    logError('aiService.generateProgram', new Error(summary), correlationId, {
+      aiErrorCode: classified.code,
+      model,
+      modelsTried,
+      upstreamStatus: classified.upstreamStatus,
+      errorClass: classified.errorClass,
+      upstreamMessage: classified.upstreamMessage,
+      attempts: attempt,
+    });
+    await logGenerationAttempt(userId, input, {
+      success: false,
+      errorMessage: `${summary} | correlationId=${correlationId} modelsTried=${modelsTried.join(',')}`,
+      retryCount,
+      generationTimeMs: Date.now() - startTime,
+      promptTokens,
+      completionTokens,
+      personalizationSource,
+    });
+    const client = clientErrorFor(classified.code);
+    throw new AiGenerationError(client.message, client.statusCode, client.retryable, classified.code);
+  };
+
+  while (attempt < maxAttempts && modelIndex < models.length) {
+    const model = models[modelIndex];
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return fail({
+        code: 'AI_TIMEOUT',
+        errorClass: 'Deadline',
+        upstreamMessage: `Total deadline of ${aiConfig.gemini.totalDeadlineMs}ms exhausted`,
+        retrySameModel: false,
+        tryNextModel: false,
+      }, model);
+    }
+    if (!modelsTried.includes(model)) modelsTried.push(model);
+    retryCount = attempt;
+
     try {
-      const prompt = attempt === 0
+      const prompt = lastErrors.length === 0
         ? basePrompt
         : buildRetryPrompt(basePrompt, lastErrors);
 
-      const geminiResult = await callGemini(prompt, correlationId);
+      const geminiResult = await callGemini(
+        prompt,
+        model,
+        Math.min(aiConfig.gemini.requestTimeoutMs, remainingMs)
+      );
       promptTokens = geminiResult.promptTokens;
       completionTokens = geminiResult.completionTokens;
 
@@ -569,73 +686,77 @@ export async function generateProgram(
 
       if (validation.valid) {
         parsedResponse = parsed;
-        retryCount = attempt;
+        usedModel = model;
         break;
       }
 
       lastErrors = validation.errors;
-      retryCount = attempt;
-
-      logWarn('aiService', `Validation failed on attempt ${attempt + 1}: ${validation.errors.join('; ')}`, correlationId);
+      lastFailure = null;
+      attempt++;
+      logWarn('aiService', `Validation failed on attempt ${attempt} (model=${model}): ${validation.errors.join('; ')}`, correlationId);
     } catch (error) {
-      retryCount = attempt;
+      const classified = classifyGeminiError(error);
+      lastFailure = { classified, model };
+      logWarn('aiService', `Gemini attempt ${attempt + 1} failed: ${formatErrorForLog(classified, model)}`, correlationId, {
+        aiErrorCode: classified.code,
+        model,
+        upstreamStatus: classified.upstreamStatus,
+      });
 
-      if (error instanceof Error && error.message === 'GEMINI_TIMEOUT') {
-        // Log and throw timeout — don't retry timeouts
-        await logGenerationAttempt(userId, input, {
-          success: false,
-          errorMessage: 'Gemini API timeout',
-          retryCount,
-          generationTimeMs: Date.now() - startTime,
-          promptTokens,
-          completionTokens,
-          personalizationSource,
-        });
-        throw new AiGenerationError(
-          'Generation is taking longer than expected. Please try again.',
-          503,
-          true
-        );
+      if (classified.code === 'AI_TIMEOUT') {
+        return fail(classified, model);
       }
 
-      if (attempt === aiConfig.gemini.maxRetries) {
-        await logGenerationAttempt(userId, input, {
-          success: false,
-          errorMessage: error instanceof Error ? error.message : 'Unknown error',
-          retryCount,
-          generationTimeMs: Date.now() - startTime,
-          promptTokens,
-          completionTokens,
-          personalizationSource,
-        });
-        throw new AiGenerationError(
-          'Program generation failed. Please try again.',
-          502,
-          true
-        );
+      // Model-level problem (retired id, unsupported option): try the next model.
+      if (!classified.retrySameModel && classified.tryNextModel) {
+        modelIndex++;
+        continue;
       }
 
-      lastErrors = [error instanceof Error ? error.message : 'Failed to parse response'];
-      logWarn('aiService', `Attempt ${attempt + 1} failed: ${lastErrors[0]}`, correlationId);
+      // Not retryable at all (missing / invalid key).
+      if (!classified.retrySameModel) {
+        return fail(classified, model);
+      }
+
+      attempt++;
+
+      if (
+        classified.code === 'AI_RESPONSE_INVALID'
+        || classified.code === 'AI_RESPONSE_TRUNCATED'
+        || classified.code === 'AI_RESPONSE_BLOCKED'
+      ) {
+        lastErrors = [
+          `Your previous response could not be used (${classified.code}). Return ONLY one complete, valid JSON object matching the required schema, with no markdown and no commentary.`,
+        ];
+        continue;
+      }
+
+      // Transient upstream failure: back off before retrying the same model.
+      if (attempt < maxAttempts) {
+        const delay = Math.min(
+          computeBackoffMs(attempt, aiConfig.gemini.retryBaseDelayMs, classified.retryAfterMs),
+          Math.max(0, deadline - Date.now())
+        );
+        if (delay > 0) await sleep(delay);
+      }
     }
   }
 
   if (!parsedResponse) {
-    // All retries exhausted with validation errors
-    await logGenerationAttempt(userId, input, {
-      success: false,
-      errorMessage: `Validation failed after ${retryCount + 1} attempts: ${lastErrors.join('; ')}`,
-      retryCount,
-      generationTimeMs: Date.now() - startTime,
-      promptTokens,
-      completionTokens,
-      personalizationSource,
-    });
-    throw new AiGenerationError(
-      "We couldn't generate a program right now. Please try again.",
-      502,
-      true
-    );
+    if (lastFailure) {
+      // Upstream / parse failure on the final attempt, or every model returned 404/400.
+      return fail(lastFailure.classified, lastFailure.model);
+    }
+
+    // All attempts exhausted with validation errors
+    const classified: ClassifiedAiError = {
+      code: 'AI_VALIDATION_FAILED',
+      errorClass: 'Validation',
+      upstreamMessage: `Validation failed after ${attempt} attempts: ${lastErrors.join('; ')}`.slice(0, 2000),
+      retrySameModel: false,
+      tryNextModel: false,
+    };
+    return fail(classified, models[Math.min(modelIndex, models.length - 1)]);
   }
 
   const generationTimeMs = Date.now() - startTime;
@@ -730,7 +851,7 @@ export async function generateProgram(
     durationWeeks: parsedResponse.durationWeeks ?? undefined,
     isAiGenerated: true,
     aiPrompt: input.inspirationSource,
-    aiModel: aiConfig.gemini.model,
+    aiModel: usedModel,
     aiGenerationTimeMs: generationTimeMs,
     workouts: createdTemplates.map(t => ({
       dayNumber: t.dayNumber,
@@ -752,7 +873,8 @@ export async function generateProgram(
 
   logInfo('aiService', `Program generated successfully in ${generationTimeMs}ms`, correlationId, {
     programId: program.id,
-    model: aiConfig.gemini.model,
+    model: usedModel,
+    modelsTried,
     retryCount,
   });
 
@@ -779,7 +901,7 @@ export async function generateProgram(
     },
     generation: {
       timeMs: generationTimeMs,
-      model: aiConfig.gemini.model,
+      model: usedModel,
       usedTrainingHistory: personalizationSource !== 'none',
       trainingHistorySummary,
       personalizationSource,
@@ -907,11 +1029,14 @@ export async function getGenerationStatus(userId: string): Promise<{
 export class AiGenerationError extends Error {
   statusCode: number;
   retryable: boolean;
+  /** Machine-readable failure class (see aiErrors.ts), returned to clients as `code`. */
+  code?: string;
 
-  constructor(message: string, statusCode: number = 500, retryable: boolean = false) {
+  constructor(message: string, statusCode: number = 500, retryable: boolean = false, code?: string) {
     super(message);
     this.name = 'AiGenerationError';
     this.statusCode = statusCode;
     this.retryable = retryable;
+    this.code = code;
   }
 }

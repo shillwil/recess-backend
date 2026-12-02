@@ -1,11 +1,37 @@
 // AI Configuration — Gemini API settings and rate limits
 
+// Primary model. `gemini-3.1-flash-lite` is the stable GA replacement Google lists
+// for `gemini-3.1-flash-lite-preview`, which was shut down on 2026-05-25
+// (https://ai.google.dev/gemini-api/docs/deprecations). Never default to a
+// `-preview` id: preview ids are retired on short notice.
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
+// Tried in order when the primary model is not served (404), rejects the
+// request (400), or is overloaded/rate limited after retries. A single retired
+// id can therefore no longer take the whole feature down.
+export const DEFAULT_GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
+
+function parseModelList(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  return value.split(',').map(s => s.trim()).filter(Boolean);
+}
+
+/** Ordered, de-duplicated list of models to try: primary first, then fallbacks. */
+export function buildModelChain(primary: string, fallbacks: string[]): string[] {
+  return Array.from(new Set([primary, ...fallbacks].map(m => m.trim()).filter(Boolean)));
+}
+
 export const aiConfig = {
   gemini: {
     apiKey: process.env.GEMINI_API_KEY || '',
-    model: process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview',
+    model: (process.env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL,
+    fallbackModels: parseModelList(process.env.GEMINI_FALLBACK_MODELS) ?? DEFAULT_GEMINI_FALLBACK_MODELS,
     requestTimeoutMs: parseInt(process.env.AI_REQUEST_TIMEOUT_MS || '120000', 10),
+    // Overall budget for all attempts. Kept below the iOS client's 120s
+    // URLRequest timeout so the app receives our error instead of timing out.
+    totalDeadlineMs: parseInt(process.env.AI_TOTAL_DEADLINE_MS || '110000', 10),
     maxRetries: parseInt(process.env.AI_MAX_RETRIES || '2', 10),
+    retryBaseDelayMs: parseInt(process.env.AI_RETRY_BASE_DELAY_MS || '1000', 10),
   },
   rateLimit: {
     freeMonthlyLimit: parseInt(process.env.AI_MAX_GENERATIONS_FREE || '3', 10),

@@ -40,6 +40,10 @@ describe('syncService', () => {
       expect(resolveLegacyExerciseName('Lat Pulldown')).toBe('Lat Pulldown Machine');
     });
 
+    it('should map "Leg Raises" to "Captain\'s Chair Leg Raises"', () => {
+      expect(resolveLegacyExerciseName('Leg Raises')).toBe('Captain\'s Chair Leg Raises');
+    });
+
     it('should return undefined for names with no legacy mapping', () => {
       expect(resolveLegacyExerciseName('Bench Press')).toBeUndefined();
     });

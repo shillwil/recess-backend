@@ -127,6 +127,7 @@ import { logWarn } from '../utils/errorResponse';
 // library names, so renamed exercises aren't recreated as orphan custom exercises
 const LEGACY_EXERCISE_NAMES: Record<string, string> = {
   'Lat Pulldown': 'Lat Pulldown Machine',
+  'Leg Raises': 'Captain\'s Chair Leg Raises',
 };
 
 export function resolveLegacyExerciseName(name: string): string | undefined {
